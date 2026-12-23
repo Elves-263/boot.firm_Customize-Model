@@ -14,7 +14,7 @@
 ### 2026-07-06 —ELVES
 - バージョン切替チェインローダーを追加（v9.1 と共通の状態ファイル /luma/chainload_target・フラグ /luma/chainload_ver.flag を使用）。
 - Rosalina に日本語表示機能を移植（UTF-8 デコードと日本語グリフ描画、font_jp.h）。
-  （のちに撤回。v1.4 で、字形を SD カードの /luma/font_jp.bin から読む形で改めて追加した）
+  （のちに撤回。v1.4 で、字形を boot.firm の後ろに付けて読む形で改めて追加した）
 - 起動時に自分の版を状態ファイルへ記録し、切替メニューが現在版を正しく判定できるよう修正。
 - 書き込み失敗時は再起動せずエラー表示するよう修正。
 - チェインロードフラグを CFG_BOOTENV の強制ブート処理より前で確認。
@@ -85,7 +85,9 @@
 - `IsPluginLoadable()` のパスバッファを `g_path` と名前の合計に合わせた。
 
 ### 2026-08 ～ 2026-10（配布版 v1.0 ～ v1.4）— ELVES
-配布版ごとの変更の詳細は、配布物の README.txt の「更新履歴」を参照。主な改変は次のとおり。
+配布版ごとの変更は、配布ソースの 更新.md を参照（v1.3 までは配布物の README.txt にもある）。主な改変は次のとおり。
+v1.4 の項には、配布までの間に取りやめたもの（バッテリー情報、メモリダンプ、ローマ字表示、SD カードの
+/luma/font_jp.bin）も入っている。取りやめた経緯は、下の 2026-10-24 と 2026-11-09 を参照。
 - v1.0: 3gx セレクター、破壊的 3gx チェッカー、3gx / txt チェッカー、配色の設定（Colors）、
   セルフテスト、SD 空き容量の警告、エラーログ（/luma/log.txt）、ファイルブラウザ（閲覧のみ）、
   セーフモード（L + R + A）を追加。
@@ -201,11 +203,10 @@
 - 追加したファイル
   - UPSTREAM_VERSION
   - arm9/source/lang.h, font_jp_ui.h
-  - sysmodules/rosalina/source/menus/ftpd.c, lang.c, text_input.c
-  - sysmodules/rosalina/include/menus/ftpd.h, lang.h, text_input.h
-  - sysmodules/rosalina/source/font_jp.c, sysmodules/rosalina/include/font_jp.h, font_jp_ui.h
-  - sysmodules/rosalina/source/update_check.c, update_tls.c, sysmodules/rosalina/include/update_check.h,
-    update_tls.h、sysmodules/rosalina/source/bearssl/（BearSSL 0.6 の一部）
+  - sysmodules/rosalina/include/fork_compat.h
+  - Rosalina に足した機能（FTP サーバー、ファイルブラウザー、バージョン切り替え、文字入力、日本語の字、
+    起動時の更新確認）と BearSSL 0.6 の一部は、v1.5 から配布ソースの common/ に 1 つだけ置き、両方の版で使う
+    （common/README.md を参照）
 - 変更したファイル
   - arm9/source/firm.c, arm9/source/firm.h, arm9/source/main.c, arm9/source/fs.c, arm9/source/fs.h,
     arm9/source/fmt.c

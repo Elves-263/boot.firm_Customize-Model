@@ -110,7 +110,9 @@
 - `IsPluginLoadable()` のパスバッファを `g_path` と名前の合計に合わせた。
 
 ### 2026-08 ～ 2026-10（配布版 v1.0 ～ v1.4）— ELVES
-配布版ごとの変更の詳細は、配布物の README.txt の「更新履歴」を参照。主な改変は次のとおり。
+配布版ごとの変更は、配布ソースの 更新.md を参照（v1.3 までは配布物の README.txt にもある）。主な改変は次のとおり。
+v1.4 の項には、配布までの間に取りやめたもの（バッテリー情報、メモリダンプ、ローマ字表示、SD カードの
+/luma/font_jp.bin）も入っている。取りやめた経緯は、下の 2026-10-24 と 2026-11-09 を参照。
 - v1.0: 3gx セレクター、破壊的 3gx チェッカー、3gx / txt チェッカー、配色の設定（Colors）、
   セルフテスト、SD 空き容量の警告、エラーログ（/luma/log.txt）、ファイルブラウザ（閲覧のみ）、
   セーフモード（L + R + A）を追加。
@@ -216,11 +218,10 @@
 
 - 追加したファイル
   - source/lang.h, source/font_jp_ui.h
-  - sysmodules/rosalina/source/menus/ftpd.c, lang.c, text_input.c
-  - sysmodules/rosalina/include/menus/ftpd.h, lang.h, text_input.h
-  - sysmodules/rosalina/source/font_jp.c, sysmodules/rosalina/include/font_jp.h, font_jp_ui.h
-  - sysmodules/rosalina/source/update_check.c, update_tls.c, sysmodules/rosalina/include/update_check.h,
-    update_tls.h、sysmodules/rosalina/source/bearssl/（BearSSL 0.6 の一部）
+  - sysmodules/rosalina/include/fork_compat.h
+  - Rosalina に足した機能（FTP サーバー、ファイルブラウザー、バージョン切り替え、文字入力、日本語の字、
+    起動時の更新確認）と BearSSL 0.6 の一部は、v1.5 から配布ソースの common/ に 1 つだけ置き、両方の版で使う
+    （common/README.md を参照）
 - 変更したファイル
   - source/firm.c, source/firm.h, source/main.c, source/fs.c, source/fs.h, source/fmt.c,
     source/patches.c, source/buttons.h, source/config.c, source/draw.c, source/draw.h, source/pin.c

@@ -81,8 +81,10 @@ Wi-Fi に繋がったあと、Rosalina が GitHub の最新のリリースの名
    （両方の版の Rosalina と build.bat がここから取る）。
 3. build.bat の `UPDATE_REPO`（所有者/名前）を設定して `build.bat 1` でビルドする。
    `release` フォルダに、Releases に添付する `Luma3DS_New_Updater.cia` ができる。
-4. GitHub でリリースを作る。
-   - タグ: `FORK_PACKAGE_TAG` と同じにする。
+4. ビルドに使ったソースをコミットして、GitHub に上げる。リリースより先に上げること
+   （後にすると、タグが 1 つ前の版のソースに付く）。
+5. GitHub でリリースを作る。
+   - タグ: `FORK_PACKAGE_TAG` と同じにし、4 で上げたコミットに付ける。
    - 添付: `release` フォルダの `Luma3DS_New_Updater.cia`。名前を変えないこと。
    - 本文は使わない（更新内容は 更新.md から出す）。
 
