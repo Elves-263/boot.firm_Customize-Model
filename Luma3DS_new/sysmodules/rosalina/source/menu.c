@@ -27,6 +27,7 @@
 #include <3ds.h>
 #include "menu.h"
 #include "menus/ftpd.h"
+#include "menus/battery.h"
 #include "draw.h"
 #include "fmt.h"
 #include "memory.h"
@@ -383,6 +384,7 @@ void menuThreadMain(void)
         Cheat_ApplyCheats();
         Cheat_AutoEnable();
         Ftpd_ReleaseMemory();
+        Battery_Sample();
 
         u32 kHeld = scanHeldKeys();
 
@@ -480,7 +482,7 @@ void menuRequestClose(void)
 
 static u32 menuScrollOffset;
 
-u8 g_menuWorkBuf[MENU_WORK_BUF_SIZE];
+u8 CTR_ALIGN(8) g_menuWorkBuf[MENU_WORK_BUF_SIZE];
 
 static u64 menuTagStart;    // メニューを開いた時刻（版の表示を流す位置を決める）
 
@@ -543,6 +545,9 @@ static void menuDraw(Menu *menu, u32 selected)
     s64 out;
     u32 version, commitHash;
     bool isRelease;
+
+    // メニューを開いている間は menuThreadMain のループが止まっているので、ここでも記録する
+    Battery_Sample();
 
     Result mcuInfoRes = menuUpdateMcuInfo();
 

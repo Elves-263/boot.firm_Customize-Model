@@ -33,7 +33,7 @@
 #include <3ds/types.h>
 
 // 改変版の版。更新アプリの版と GitHub のリリースのタグもこれに合わせる（build.bat がここから読む）
-#define FORK_PACKAGE_TAG   "v1.5"
+#define FORK_PACKAGE_TAG   "v1.6"
 
 // menus/fork_menus.c
 extern bool g_safeMode;

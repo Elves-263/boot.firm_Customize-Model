@@ -37,6 +37,8 @@ int socAccept(int sockfd, struct sockaddr *addr, socklen_t *addrlen);
 int socConnect(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 int socPoll(struct pollfd *fds, nfds_t nfds, int timeout);
 int socSetsockopt(int sockfd, int level, int optname, const void *optval, socklen_t optlen);
+int socSetNonblocking(int sockfd);
+bool socWouldBlock(void);
 int socClose(int sockfd);
 long socGethostid(void);
 

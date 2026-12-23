@@ -56,6 +56,9 @@
 #define ForkCompat_MenuEnter()  menuEnter()
 #define ForkCompat_MenuLeave()  menuLeave()
 
+// v9.1 には温度の単位の設定がない
+#define ForkCompat_IsFahrenheit()   false
+
 static inline bool isServiceUsable(const char *name)
 {
     bool r;

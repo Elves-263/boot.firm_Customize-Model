@@ -35,6 +35,7 @@
 #include "plgloader.h"
 #include "menus/n3ds.h"
 #include "menus/ftpd.h"
+#include "menus/battery.h"
 #include "menus/cheats.h"
 #include "font_jp.h"
 #include "minisoc.h"
@@ -149,7 +150,6 @@ u32 waitCombo(void)
 
 static MyThread menuThread;
 static u8 ALIGN(8) menuThreadStack[0x1800];
-static u8 batteryLevel = 255;
 static u32 homeBtnPressed = 0;
 
 MyThread *menuCreateThread(void)
@@ -224,6 +224,7 @@ void    menuThreadMain(void)
         }
 
         Ftpd_ReleaseMemory();
+        Battery_Sample();
 
         svcSleepThread(50 * 1000 * 1000LL);
     }
@@ -324,7 +325,7 @@ void menuLeave(void)
 
 static u32 menuScrollOffset;
 
-u8 g_menuWorkBuf[MENU_WORK_BUF_SIZE];
+u8 ALIGN(8) g_menuWorkBuf[MENU_WORK_BUF_SIZE];
 
 static void menuDraw(Menu *menu, u32 selected)
 {
@@ -332,16 +333,10 @@ static void menuDraw(Menu *menu, u32 selected)
     s64 out;
     u32 version, commitHash;
     bool isRelease;
-    bool isMcuHwcRegistered;
+    BatteryReading battery;
 
-    if(R_SUCCEEDED(srvIsServiceRegistered(&isMcuHwcRegistered, "mcu::HWC")) && isMcuHwcRegistered && R_SUCCEEDED(mcuHwcInit()))
-    {
-        if(R_FAILED(MCUHWC_GetBatteryLevel(&batteryLevel)))
-            batteryLevel = 255;
-        mcuHwcExit();
-    }
-    else
-        batteryLevel = 255;
+    // メニューを開いている間は menuThreadMain のループが止まっているので、ここでも記録する
+    Battery_Sample();
 
     svcGetSystemInfo(&out, 0x10000, 0);
     version = (u32)out;
@@ -434,12 +429,15 @@ static void menuDraw(Menu *menu, u32 selected)
         Draw_DrawString(SCREEN_BOT_WIDTH - 10 - SPACING_X * n, 10, COLOR_WHITE, ipBuffer);
     }
 
-    Draw_DrawFormattedString(SCREEN_BOT_WIDTH - 10 - 4 * SPACING_X, SCREEN_BOT_HEIGHT - 20, COLOR_WHITE, "    ");
-
-    if(batteryLevel != 255)
-        Draw_DrawFormattedString(SCREEN_BOT_WIDTH - 10 - 4 * SPACING_X, SCREEN_BOT_HEIGHT - 20, COLOR_WHITE, "%02hhu%%", batteryLevel);
-    else
-        Draw_DrawString(SCREEN_BOT_WIDTH - 10 - 4 * SPACING_X, SCREEN_BOT_HEIGHT - 20, COLOR_WHITE, "    ");
+    // 温度・電圧・残量（0.1% に丸める）。桁が減ったときに前の字が残らないよう、右に寄せて空白で埋める
+    char batteryStr[24] = "";
+    if(Battery_Read(&battery))
+    {
+        u32 tenths = ((u32)battery.pctQ8 * 10 + 128) / 256;
+        sprintf(batteryStr, "%d\xF8""C  %lu.%02luV  %lu.%lu%%", (int)battery.temperature, // CP437
+                (u32)battery.milliVolts / 1000, (u32)battery.milliVolts % 1000 / 10, tenths / 10, tenths % 10);
+    }
+    Draw_DrawFormattedString(SCREEN_BOT_WIDTH - 10 - 21 * SPACING_X, SCREEN_BOT_HEIGHT - 20, COLOR_WHITE, "%21s", batteryStr);
 
     if(isRelease)
         Draw_DrawFormattedString(10, SCREEN_BOT_HEIGHT - 20, COLOR_TITLE, "Luma3DS %s", versionString);

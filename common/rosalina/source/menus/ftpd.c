@@ -31,6 +31,7 @@
 #include "menus/ftpd.h"
 #include "menus/lang.h"
 #include "minisoc.h"
+#include "sock_util.h"
 #include "draw.h"
 #include "font_jp.h"
 #include "fmt.h"
@@ -44,7 +45,14 @@
 #define FTPD_XFER_SIZE     0x8000
 #define FTPD_LIST_MAX      1024
 #define FTPD_MAX_SESSIONS  4
-#define FTPD_DATA_TIMEOUT  10
+#define FTPD_OUT_SIZE      0x1000
+#define FTPD_DATA_TIMEOUT  10          // データ接続がつながるまで待つ秒数
+#define FTPD_STALL_TIMEOUT 60          // 転送が進まないまま待つ秒数
+#define FTPD_IDLE_TIMEOUT  300         // 何もしていない接続を残す秒数
+#define FTPD_EVICT_TIMEOUT 60          // 満席のときに、何もしていない接続を閉じてよくなる秒数
+#define FTPD_NET_INTERVAL  2           // Wi-Fi の状態を調べる間隔（秒）
+#define FTPD_NET_FAILS     2           // 続けてこの回数つながっていなければ、切れたとみなす
+#define FTPD_POLL_FAILS    10          // 続けてこの回数 socPoll に失敗したら、待ち受けを作り直す
 #define FTPD_MS_1900_2000  3155673600000ULL
 #define FTPD_RECENT_MS     (180ULL * 24 * 60 * 60 * 1000)
 #define FTPD_MAX_MS        (8000ULL * 365 * 24 * 60 * 60 * 1000)
@@ -71,7 +79,8 @@ typedef struct FtpdSession
     int         data;
     u32         ip;
     u32         state;
-    u64         deadline;
+    u64         deadline;       // 転送中に、これを過ぎても進まなければ中断する
+    u64         activeTick;     // 最後にコマンドを受けたか、転送が終わった時刻
     u64         rest;
     u64         size;
     u64         startTick;
@@ -82,17 +91,24 @@ typedef struct FtpdSession
     Handle      dir;
     FS_Archive  archive;
     u32         cmdLen;
+    u32         outLen;         // out に入っている一覧の長さと、そのうち送った長さ
+    u32         outSent;
     char        shown[40];
     char        cwd[FTPD_PATH_MAX];
     char        renameFrom[FTPD_PATH_MAX];
     char        xferPath[FTPD_PATH_MAX];
     char        cmd[FTPD_CMD_MAX];
+    char        out[FTPD_OUT_SIZE];
 } FtpdSession;
 
 typedef struct FtpdState
 {
     u8          stack[FTPD_STACK_SIZE];
     u8          xfer[FTPD_XFER_SIZE];
+    // xfer に残っている、送信用に読んだファイルの中身。xferOwner が NULL なら残っていない
+    FtpdSession *xferOwner;
+    u64         xferPos;
+    u32         xferLen;
     FtpdSession sessions[FTPD_MAX_SESSIONS];
     char        line[FTPD_CMD_MAX];
     char        scratch[FTPD_PATH_MAX];
@@ -111,7 +127,15 @@ static FtpdState *g_state;
 
 static u32  g_transfers;
 
+static u32  g_listenIp;
+static u32  g_netFails;
+
 // ---------------------------------------------------------------- utilities
+
+static u64 ftpdSeconds(u32 seconds)
+{
+    return (u64)seconds * SYSCLOCK_ARM11;
+}
 
 static bool ftpdWait(int sock, int events)
 {
@@ -120,7 +144,7 @@ static bool ftpdWait(int sock, int events)
     pfd.fd = sock;
     pfd.events = events;
 
-    for (u32 tries = 0; ftpdEnabled && tries < 60; ++tries)
+    for (u32 tries = 0; ftpdEnabled && tries < 10; ++tries)
     {
         pfd.revents = 0;
 
@@ -159,6 +183,20 @@ static bool ftpdSend(int sock, const void *buf, u32 len)
     }
 
     return true;
+}
+
+// 空きがある分だけ送り、送った長さを返す（0 は空きなし、負の値は失敗）。ほかの接続を待たせない
+static s32 ftpdSendSome(int sock, const void *buf, u32 len)
+{
+    ssize_t n = socSend(sock, buf, len, 0);
+
+    if (n < 0 && socWouldBlock())
+    {
+        svcSleepThread(1 * 1000 * 1000LL);
+        return 0;
+    }
+
+    return n > 0 ? (s32)n : -1;
 }
 
 static void ftpdReply(int sock, const char *fmt, ...)
@@ -460,7 +498,6 @@ static void ftpdStopTransfer(FtpdSession *s)
         if (s->state == FTPD_STOR)
             FSFILE_Flush(s->file.handle);
         IFile_Close(&s->file);
-        ++g_transfers;
     }
     else if (s->state != FTPD_IDLE)
     {
@@ -468,7 +505,11 @@ static void ftpdStopTransfer(FtpdSession *s)
         FSUSER_CloseArchive(s->archive);
     }
 
+    if (g_state->xferOwner == s)
+        g_state->xferOwner = NULL;
+
     s->state = FTPD_IDLE;
+    s->activeTick = svcGetSystemTick();
     ftpdCloseData(s);
 }
 
@@ -500,7 +541,9 @@ static void ftpdBeginTransfer(FtpdSession *s, u32 state, const char *reply)
     s->rest = 0;
     s->startTick = svcGetSystemTick();
     s->startPos = s->file.pos;
-    s->deadline = s->startTick + (u64)FTPD_DATA_TIMEOUT * SYSCLOCK_ARM11;
+    s->deadline = s->startTick + ftpdSeconds(FTPD_DATA_TIMEOUT);
+    s->outLen = 0;
+    s->outSent = 0;
     FontJp_CopyUtf8(s->shown, sizeof(s->shown), ftpdBaseName(s->xferPath));
 
     ftpdReply(s->ctrl, reply);
@@ -509,26 +552,28 @@ static void ftpdBeginTransfer(FtpdSession *s, u32 state, const char *reply)
         ftpdFailDataConn(s);
 }
 
-static void ftpdStepList(FtpdSession *s)
+static void ftpdProgress(FtpdSession *s)
+{
+    s->deadline = svcGetSystemTick() + ftpdSeconds(FTPD_STALL_TIMEOUT);
+}
+
+// 一覧の続きを s->out に入れる。フォルダの終わりまで読んでいれば 0 件のまま
+static void ftpdFillList(FtpdSession *s)
 {
     FS_Path base = IFile_MakeUtf8Path(g_state->pathW, s->xferPath);
     bool haveBase = base.type == PATH_UTF16;
     u32 baseUnits = haveBase ? base.size / 2 - 1 : 0;
     u32 len = 0;
-    bool more = true;
 
-    while (len + FTPD_LIST_MAX <= sizeof(g_state->xfer))
+    while (len + FTPD_LIST_MAX <= sizeof(s->out))
     {
         FS_DirectoryEntry entry;
         u32 n = 0;
 
         if (R_FAILED(FSDIR_Read(s->dir, &n, 1, &entry)) || n == 0)
-        {
-            more = false;
             break;
-        }
 
-        char *line = (char *)g_state->xfer + len;
+        char *line = s->out + len;
         u32 prefix = 0;
 
         if (s->state == FTPD_LIST)
@@ -555,28 +600,76 @@ static void ftpdStepList(FtpdSession *s)
         len += prefix + units + 2;
     }
 
-    if (len != 0 && !ftpdSend(s->data, g_state->xfer, len))
-        ftpdEndTransfer(s, "426 Transfer aborted.\r\n");
-    else if (!more)
+    s->outLen = len;
+    s->outSent = 0;
+}
+
+static void ftpdStepList(FtpdSession *s)
+{
+    if (s->outSent == s->outLen)
+        ftpdFillList(s);
+
+    if (s->outLen == 0)
+    {
         ftpdEndTransfer(s, "226 Directory send OK.\r\n");
+        return;
+    }
+
+    s32 n = ftpdSendSome(s->data, s->out + s->outSent, s->outLen - s->outSent);
+    if (n < 0)
+        ftpdEndTransfer(s, "426 Transfer aborted.\r\n");
+    else if (n > 0)
+    {
+        s->outSent += (u32)n;
+        ftpdProgress(s);
+    }
 }
 
 static void ftpdStepRetr(FtpdSession *s)
 {
-    u64 read = 0;
+    u64 pos = s->file.pos; // ここまで送った
 
-    if (s->file.pos < s->size)
+    if (pos < s->size)
     {
-        if (R_FAILED(IFile_Read(&s->file, &read, g_state->xfer, sizeof(g_state->xfer))) || read == 0 ||
-            !ftpdSend(s->data, g_state->xfer, (u32)read))
+        // 前に読んだ分が残っていれば、その続きを送る。ほかの転送が xfer を使ったあとなら読み直す
+        if (g_state->xferOwner != s || pos < g_state->xferPos || pos >= g_state->xferPos + g_state->xferLen)
+        {
+            u64 read = 0;
+            Result res = IFile_Read(&s->file, &read, g_state->xfer, sizeof(g_state->xfer));
+
+            g_state->xferOwner = NULL;
+            s->file.pos = pos;
+
+            if (R_FAILED(res) || read == 0)
+            {
+                ftpdEndTransfer(s, "426 Transfer aborted.\r\n");
+                return;
+            }
+
+            g_state->xferOwner = s;
+            g_state->xferPos = pos;
+            g_state->xferLen = (u32)read;
+        }
+
+        u32 offset = (u32)(pos - g_state->xferPos);
+        s32 n = ftpdSendSome(s->data, g_state->xfer + offset, g_state->xferLen - offset);
+        if (n < 0)
         {
             ftpdEndTransfer(s, "426 Transfer aborted.\r\n");
             return;
         }
+        if (n > 0)
+        {
+            s->file.pos = pos + (u32)n;
+            ftpdProgress(s);
+        }
     }
 
     if (s->file.pos >= s->size)
+    {
+        ++g_transfers;
         ftpdEndTransfer(s, "226 Transfer complete.\r\n");
+    }
 }
 
 static void ftpdStepStor(FtpdSession *s)
@@ -584,21 +677,31 @@ static void ftpdStepStor(FtpdSession *s)
     u32 len = 0;
     u64 written = 0;
     ssize_t n;
+    bool waiting = false;
+
+    g_state->xferOwner = NULL;
 
     do
     {
         n = socRecv(s->data, g_state->xfer + len, sizeof(g_state->xfer) - len, 0);
         if (n > 0)
             len += (u32)n;
+        else if (n < 0)
+            waiting = socWouldBlock();
     }
     while (n > 0 && len < sizeof(g_state->xfer) && ftpdReadable(s->data));
 
     if (len != 0 && R_FAILED(IFile_Write(&s->file, &written, g_state->xfer, len, 0)))
         ftpdEndTransfer(s, "426 Transfer aborted.\r\n");
     else if (n == 0)
+    {
+        ++g_transfers;
         ftpdEndTransfer(s, "226 Transfer complete.\r\n");
-    else if (n < 0)
+    }
+    else if (n < 0 && !waiting)
         ftpdEndTransfer(s, "426 Transfer aborted.\r\n");
+    else if (len != 0)
+        ftpdProgress(s);
 }
 
 static void ftpdStep(FtpdSession *s, int fd, int revents)
@@ -616,18 +719,29 @@ static void ftpdStep(FtpdSession *s, int fd, int revents)
         socClose(s->pasv);
         s->pasv = -1;
 
+        // 空きを待たないようにできなければ、1 台の遅れでほかの接続が止まるので使わない
+        if (s->data >= 0 && socSetNonblocking(s->data) != 0)
+        {
+            socClose(s->data);
+            s->data = -1;
+        }
+
         if (s->data < 0)
             ftpdFailDataConn(s);
         else if (s->state == FTPD_STOR && s->truncateAt != FTPD_NO_TRUNCATE &&
                  R_FAILED(FSFILE_SetSize(s->file.handle, s->truncateAt)))
             ftpdEndTransfer(s, "451 Cannot truncate file.\r\n");
+        else
+            ftpdProgress(s);
     }
     else if (fd == s->data)
     {
-        if (s->state == FTPD_RETR)
-            ftpdStepRetr(s);
-        else if (s->state == FTPD_STOR)
+        if (s->state == FTPD_STOR)
             ftpdStepStor(s);
+        else if (!(revents & POLLOUT)) // 相手が切った
+            ftpdEndTransfer(s, "426 Transfer aborted.\r\n");
+        else if (s->state == FTPD_RETR)
+            ftpdStepRetr(s);
         else
             ftpdStepList(s);
     }
@@ -1083,12 +1197,45 @@ static bool ftpdReceive(FtpdSession *s)
     if (n > 0)
     {
         s->cmdLen += (u32)n;
+        s->activeTick = svcGetSystemTick();
         if (!ftpdProcess(s))
             return true;
     }
 
     ftpdCloseSession(s);
     return false;
+}
+
+// 何もしていない時間がいちばん長い接続を閉じて、席を空ける
+static bool ftpdEvictIdle(void)
+{
+    u64 now = svcGetSystemTick();
+    FtpdSession *oldest = NULL;
+
+    for (u32 i = 0; i < FTPD_MAX_SESSIONS; ++i)
+    {
+        FtpdSession *s = &g_state->sessions[i];
+
+        if (s->state == FTPD_IDLE && now - s->activeTick > ftpdSeconds(FTPD_EVICT_TIMEOUT) &&
+            (oldest == NULL || s->activeTick < oldest->activeTick))
+            oldest = s;
+    }
+
+    if (oldest == NULL)
+        return false;
+
+    ftpdReply(oldest->ctrl, "421 Closing idle connection.\r\n");
+    ftpdCloseSession(oldest);
+    return true;
+}
+
+static bool ftpdIsFull(void)
+{
+    for (u32 i = 0; i < FTPD_MAX_SESSIONS; ++i)
+        if (g_state->sessions[i].ctrl < 0)
+            return false;
+
+    return true;
 }
 
 static void ftpdAccept(void)
@@ -1099,6 +1246,13 @@ static void ftpdAccept(void)
     int sock = socAccept(g_listenSock, (struct sockaddr *)&caddr, &clen);
     if (sock < 0)
         return;
+
+    if (ftpdIsFull() && !ftpdEvictIdle())
+    {
+        ftpdReply(sock, "421 Too many connections.\r\n");
+        socClose(sock);
+        return;
+    }
 
     for (u32 i = 0; i < FTPD_MAX_SESSIONS; ++i)
     {
@@ -1113,14 +1267,92 @@ static void ftpdAccept(void)
         s->renameFrom[0] = 0;
         s->cmdLen = 0;
         s->rest = 0;
+        s->activeTick = svcGetSystemTick();
         s->ctrl = sock;
 
         ftpdReply(sock, "220 Luma3DS ftpd ready.\r\n");
         return;
     }
+}
 
-    ftpdReply(sock, "421 Too many connections.\r\n");
-    socClose(sock);
+// ---------------------------------------------------------------- network
+
+static bool ftpdListen(void)
+{
+    struct sockaddr_in saddr;
+
+    g_listenSock = socSocket(AF_INET, SOCK_STREAM, 0);
+    if (g_listenSock < 0)
+    {
+        g_listenSock = -1;
+        return false;
+    }
+
+    g_listenIp = socGethostid();
+
+    memset(&saddr, 0, sizeof(saddr));
+    saddr.sin_family = AF_INET;
+    saddr.sin_port = htons(FTPD_PORT);
+    saddr.sin_addr.s_addr = g_listenIp;
+
+    if (socBind(g_listenSock, (struct sockaddr *)&saddr, sizeof(saddr)) == 0 &&
+        socListen(g_listenSock, FTPD_MAX_SESSIONS) == 0)
+        return true;
+
+    socClose(g_listenSock);
+    g_listenSock = -1;
+    return false;
+}
+
+// 相手に知らせずにすぐ閉じるようにする。残っていると、同じポートで待ち受けを作り直せない
+static void ftpdSetAbort(int sock)
+{
+    struct linger linger;
+
+    linger.l_onoff = 1;
+    linger.l_linger = 0;
+    socSetsockopt(sock, SOL_SOCKET, SO_LINGER, &linger, sizeof(linger));
+}
+
+// ネットワークが変わったあと、使えなくなった接続と待ち受けをすべて閉じる
+static void ftpdAbortAll(void)
+{
+    for (u32 i = 0; i < FTPD_MAX_SESSIONS; ++i)
+    {
+        FtpdSession *s = &g_state->sessions[i];
+
+        if (s->ctrl < 0)
+            continue;
+
+        if (s->data >= 0)
+            ftpdSetAbort(s->data);
+        ftpdSetAbort(s->ctrl);
+        ftpdCloseSession(s);
+    }
+
+    if (g_listenSock >= 0)
+    {
+        ftpdSetAbort(g_listenSock);
+        socClose(g_listenSock);
+        g_listenSock = -1;
+    }
+}
+
+// IP アドレスが変わったか、切れていた Wi-Fi がつながり直したとき true
+static bool ftpdNetworkChanged(void)
+{
+    u32 ip = socGethostid();
+
+    if (ip == 0 || ip == 0xFFFFFFFF || !Wifi__IsConnected())
+    {
+        if (g_netFails < FTPD_NET_FAILS)
+            ++g_netFails;
+        return false;
+    }
+
+    bool changed = ip != g_listenIp || g_netFails >= FTPD_NET_FAILS;
+    g_netFails = 0;
+    return changed;
 }
 
 static bool ftpdJoin(s64 timeout)
@@ -1149,6 +1381,8 @@ MyThread *ftpdCreateThread(void)
     }
 
     memset(g_state->sessions, 0, sizeof(g_state->sessions));
+    g_state->xferOwner = NULL;
+    g_netFails = 0;
 
     for (u32 i = 0; i < FTPD_MAX_SESSIONS; ++i)
     {
@@ -1175,40 +1409,44 @@ void ftpdThreadMain(void)
         return;
     }
 
-    g_listenSock = socSocket(AF_INET, SOCK_STREAM, 0);
-
     u32 tries = 15;
-    while (g_listenSock < 0 && --tries > 0)
-    {
+    while (!ftpdListen() && --tries > 0)
         svcSleepThread(100 * 1000 * 1000LL);
-        g_listenSock = socSocket(AF_INET, SOCK_STREAM, 0);
-    }
 
-    if (g_listenSock < 0 || tries == 0)
+    if (tries == 0)
     {
         miniSocExit();
         ftpdEnabled = false;
         return;
     }
 
-    struct sockaddr_in saddr;
-    memset(&saddr, 0, sizeof(saddr));
-    saddr.sin_family = AF_INET;
-    saddr.sin_port = htons(FTPD_PORT);
-    saddr.sin_addr.s_addr = socGethostid();
-
-    if (socBind(g_listenSock, (struct sockaddr *)&saddr, sizeof(saddr)) != 0 ||
-        socListen(g_listenSock, FTPD_MAX_SESSIONS) != 0)
-    {
-        socClose(g_listenSock);
-        g_listenSock = -1;
-        miniSocExit();
-        ftpdEnabled = false;
-        return;
-    }
+    u64 netTick = svcGetSystemTick();
+    u32 pollFails = 0;
+    bool reopen = false;
 
     while (ftpdEnabled)
     {
+        u64 now = svcGetSystemTick();
+
+        if (now - netTick > ftpdSeconds(FTPD_NET_INTERVAL))
+        {
+            netTick = now;
+            if (ftpdNetworkChanged())
+                reopen = true;
+        }
+
+        if (reopen)
+        {
+            ftpdAbortAll();
+            if (!ftpdListen())
+            {
+                svcSleepThread(1000 * 1000 * 1000LL);
+                continue;
+            }
+            pollFails = 0;
+            reopen = false;
+        }
+
         struct pollfd pfds[1 + 2 * FTPD_MAX_SESSIONS];
         s32 ctrlIdx[FTPD_MAX_SESSIONS];
         s32 xferIdx[FTPD_MAX_SESSIONS];
@@ -1246,14 +1484,24 @@ void ftpdThreadMain(void)
             }
         }
 
-        if (socPoll(pfds, n, 100) < 0)
+        int pollRes = socPoll(pfds, n, 100);
+        if (pollRes < -10000) // soc:U が使えなくなった
+            break;
+        if (pollRes < 0)
         {
+            if (++pollFails >= FTPD_POLL_FAILS)
+                reopen = true;
             svcSleepThread(100 * 1000 * 1000LL);
             continue;
         }
+        pollFails = 0;
 
-        if (pfds[0].revents & POLLIN)
-            ftpdAccept();
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+        {
+            reopen = true;
+            svcSleepThread(1000 * 1000 * 1000LL);
+            continue;
+        }
 
         for (u32 i = 0; i < FTPD_MAX_SESSIONS; ++i)
         {
@@ -1266,13 +1514,31 @@ void ftpdThreadMain(void)
             if (!ctrlReady && xferIdx[i] >= 0 && pfds[xferIdx[i]].revents != 0)
                 ftpdStep(s, pfds[xferIdx[i]].fd, pfds[xferIdx[i]].revents);
 
-            if (s->ctrl >= 0 && s->state != FTPD_IDLE && s->data < 0 && svcGetSystemTick() > s->deadline)
-                ftpdFailDataConn(s);
+            if (s->ctrl >= 0 && s->state != FTPD_IDLE && svcGetSystemTick() > s->deadline)
+            {
+                if (s->data < 0)
+                    ftpdFailDataConn(s);
+                else
+                    ftpdEndTransfer(s, "426 Transfer timed out.\r\n");
+            }
 
             if (s->ctrl >= 0 && s->state == FTPD_IDLE && ftpdProcess(s))
                 ftpdCloseSession(s);
+
+            if (s->ctrl >= 0 && s->state == FTPD_IDLE &&
+                svcGetSystemTick() - s->activeTick > ftpdSeconds(FTPD_IDLE_TIMEOUT))
+            {
+                ftpdReply(s->ctrl, "421 Idle timeout.\r\n");
+                ftpdCloseSession(s);
+            }
         }
+
+        // 席を空けるために接続を閉じることがあるので、上のループで結果を使い終えてから受け付ける
+        if (pfds[0].revents & POLLIN)
+            ftpdAccept();
     }
+
+    ftpdEnabled = false;
 
     for (u32 i = 0; i < FTPD_MAX_SESSIONS; ++i)
     {
@@ -1338,7 +1604,10 @@ void RosalinaMenu_Ftpd(void)
                 if (g_state->sessions[i].ctrl >= 0)
                     ++connected;
 
-            y = Draw_DrawString(10, y, COLOR_LIME, Lang(STR_RUNNING));
+            if (g_netFails >= FTPD_NET_FAILS)
+                y = Draw_DrawString(10, y, COLOR_YELLOW, TR("Wi-Fi がつながるのを待っています。\n\n", "Waiting for Wi-Fi...\n\n"));
+            else
+                y = Draw_DrawString(10, y, COLOR_LIME, Lang(STR_RUNNING));
             y = Draw_DrawFormattedString(10, y, COLOR_WHITE, "ftp://%lu.%lu.%lu.%lu:%lu\n\n",
                                          ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF,
                                          (ip >> 24) & 0xFF, (u32)FTPD_PORT);

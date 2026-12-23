@@ -37,6 +37,7 @@
 #include "menus/sysconfig.h"
 #include "menus/screen_filters.h"
 #include "menus/ftpd.h"
+#include "menus/battery.h"
 #include "menus/text_input.h"
 #include "plugin.h"
 #include "ifile.h"
@@ -63,6 +64,7 @@ Menu rosalinaMenu = {
         { TR("バージョン切り替え (v9.1/v" LUMA_NEW_VERSION ")", "Switch version (v9.1/v" LUMA_NEW_VERSION ")"), METHOD, .method = &RosalinaMenu_ChainloadVersionToggle },
         { TR("電源オフ／再起動", "Power off / reboot"), METHOD, .method = &RosalinaMenu_PowerOffOrReboot },
         { TR("FTP サーバー", "FTP server"), METHOD, .method = &RosalinaMenu_Ftpd },
+        { TR("バッテリー情報", "Battery info"), METHOD, .method = &RosalinaMenu_BatteryInfo },
         { TR("システム情報", "System info"), METHOD, .method = &RosalinaMenu_ShowSystemInfo },
         { TR("クレジット", "Credits"), METHOD, .method = &RosalinaMenu_ShowCredits },
         { TR("デバッグ情報", "Debug info"), METHOD, .method = &RosalinaMenu_ShowDebugInfo, .visibility = &rosalinaMenuShouldShowDebugInfo },

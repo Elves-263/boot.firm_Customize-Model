@@ -1,5 +1,6 @@
 #include <3ds.h>
 #include "3gx.h"
+#include "plugin_check.h"
 #include "menus/lang.h"
 #include "ifile.h"
 #include "utils.h" // for makeARMBranch
@@ -508,320 +509,27 @@ static bool     ResolvePluginPath(u64 tid, bool *declined)
     return true;
 }
 
-typedef struct DestructiveKeyword
-{
-    const char *text;
-    u32         weight;
-} DestructiveKeyword;
-
-static const DestructiveKeyword g_destructiveKeywords[] =
-{
-    { "boot9strap",   40 },
-    { "boot.firm",    40 },
-    { "private",      25 },
-    { "cias",         20 },
-    { "gm9",          20 },
-    { "fbi",          20 },
-    { "Nintendo 3DS", 15 },
-    { "DCIM",         10 },
-    { "JKSV",         10 },
-    { "Splashes",     10 },
-};
-#define DESTRUCTIVE_KEYWORD_COUNT (sizeof(g_destructiveKeywords) / sizeof(g_destructiveKeywords[0]))
-#define SCAN_BUFFER_SIZE    0x2000
-#define SCAN_CARRY_SIZE     32
-#define APPROVED_PATH       "/luma/plugins/.approved3gx"
-
-static char lowerAscii(char c)
-{
-    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
-}
-
-static bool     MatchPathKeyword(const u8 *buf, u32 len, u32 pos, const char *keyword, u32 unit, bool last)
-{
-    for (u32 i = 0; keyword[i] != 0; ++i, pos += unit)
-    {
-        if (pos + unit > len || lowerAscii((char)buf[pos]) != lowerAscii(keyword[i]) || (unit == 2 && buf[pos + 1] != 0))
-            return false;
-    }
-
-    if (pos + unit > len)
-        return last;
-
-    return (buf[pos] == '/' || buf[pos] == '"' || buf[pos] == 0) && (unit == 1 || buf[pos + 1] == 0);
-}
-
-static void     ScanForKeywords(const u8 *buf, u32 len, u32 base, bool last, bool *found, u32 *offsets, u8 *units)
-{
-    for (u32 s = 0; s + 1 < len; ++s)
-    {
-        if (buf[s] != '/' && buf[s] != ':')
-            continue;
-
-        for (u32 unit = 1; unit <= 2; ++unit)
-        {
-            if (unit == 2 && buf[s + 1] != 0)
-                continue;
-
-            for (u32 i = 0; i < DESTRUCTIVE_KEYWORD_COUNT; ++i)
-            {
-                if (!found[i] && MatchPathKeyword(buf, len, s + unit, g_destructiveKeywords[i].text, unit, last))
-                {
-                    found[i] = true;
-                    offsets[i] = base + s + unit;
-                    units[i] = (u8)unit;
-                }
-            }
-        }
-    }
-}
-
-#define APPROVED_CACHE_SIZE 32
-
-static u64      g_approvedHashes[APPROVED_CACHE_SIZE];
-static u32      g_approvedCount;
-static bool     g_approvedLoaded;
-
-static void     LoadApprovals(void)
-{
-    IFile   f;
-    u64     total = 0;
-
-    g_approvedLoaded = true;
-
-    if (R_SUCCEEDED(IFile_Open(&f, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, APPROVED_PATH), FS_OPEN_READ)))
-    {
-        if (R_FAILED(IFile_Read(&f, &total, g_approvedHashes, sizeof(g_approvedHashes))))
-            total = 0;
-        IFile_Close(&f);
-    }
-
-    g_approvedCount = (u32)total / sizeof(u64);
-}
-
-static void     SaveApprovals(void)
-{
-    IFile   f;
-    u64     total;
-    u32     size = g_approvedCount * sizeof(u64);
-
-    if (R_SUCCEEDED(IFile_Open(&f, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, APPROVED_PATH), FS_OPEN_CREATE | FS_OPEN_WRITE)))
-    {
-        IFile_Write(&f, &total, g_approvedHashes, size, FS_WRITE_FLUSH);
-        FSFILE_SetSize(f.handle, size);
-        IFile_Close(&f);
-    }
-}
-
-static bool     IsHashApproved(u64 hash)
-{
-    if (!g_approvedLoaded)
-        LoadApprovals();
-
-    for (u32 i = 0; i < g_approvedCount; ++i)
-        if (g_approvedHashes[i] == hash)
-            return true;
-
-    return false;
-}
-
-static void     RememberApproval(u64 hash)
-{
-    if (IsHashApproved(hash))
-        return;
-
-    if (g_approvedCount < APPROVED_CACHE_SIZE)
-        g_approvedHashes[g_approvedCount++] = hash;
-    else
-    {
-        for (u32 i = 1; i < APPROVED_CACHE_SIZE; ++i)
-            g_approvedHashes[i - 1] = g_approvedHashes[i];
-
-        g_approvedHashes[APPROVED_CACHE_SIZE - 1] = hash;
-    }
-
-    SaveApprovals();
-}
-
-static void     DrawMatchDetails(IFile *plugin, const bool *found, const u32 *offsets, const u8 *units)
-{
-    static char raw[48];
-    char        text[25];
-    u64         total;
-    u32         posY = 30;
-
-    Draw_DrawString(10, 10, COLOR_TITLE, Lang(STR_MATCHED_LOCATIONS));
-
-    for (u32 i = 0; i < DESTRUCTIVE_KEYWORD_COUNT; ++i)
-    {
-        u32 n = 0;
-
-        if (!found[i])
-            continue;
-
-        u32 back = 8 * units[i];
-        u32 base = offsets[i] > back ? offsets[i] - back : 0;
-
-        plugin->pos = base;
-        if (R_SUCCEEDED(IFile_Read(plugin, &total, raw, 24 * units[i])))
-        {
-            u32 got = (u32)total / units[i];
-
-            for (n = 0; n < got; ++n)
-            {
-                char c = raw[n * units[i]];
-                text[n] = (c >= 0x20 && c < 0x7F) ? c : '.';
-            }
-        }
-        text[n] = 0;
-
-        posY = Draw_DrawFormattedString(10, posY, COLOR_WHITE, "%08lx %-12s %s\n",
-                                        offsets[i], g_destructiveKeywords[i].text, text);
-    }
-}
-
+// 壊す動きのある 3gx でないかを調べる（使わないを選んだら false）。プラグインのメモリの、まだ使っていないところを使う
+// （いちばん後ろの fileSize 分には、3gx のヘッダーが入っている）
 static bool     CheckForDestructivePlugin(IFile *plugin, const _3gx_Header *header, u64 fileSize)
 {
-    static u8   buffer[SCAN_BUFFER_SIZE];
-    const u32   ranges[1][2] = { { (u32)header->code, header->codeSize } };
-    u64         savedPos = plugin->pos;
-    u64         total;
-    u64         hash = 0xCBF29CE484222325ULL;
-    bool        found[DESTRUCTIVE_KEYWORD_COUNT] = { false };
-    u32         matchOffset[DESTRUCTIVE_KEYWORD_COUNT] = { 0 };
-    u8          matchUnit[DESTRUCTIVE_KEYWORD_COUNT] = { 0 };
-    bool        readFailed = false;
+    PluginCheckInput    input;
+    u8                 *buffer = g_memBlock + sizeof(PluginHeader);
+    u32                 size = (u32)((const u8 *)header - buffer);
+    bool                isAllowed;
 
-    for (u32 r = 0; r < sizeof(ranges) / sizeof(ranges[0]) && !readFailed; ++r)
-    {
-        u32 offset = ranges[r][0];
-        u32 end = ranges[r][0] + ranges[r][1];
-        u32 carry = 0;
+    memset(&input, 0, sizeof(input));
+    input.codeOffset = (u32)header->code;
+    input.size = header->codeSize;
+    input.hasTitleId = header->targets.count == 1;
+    if (input.hasTitleId)
+        input.lowTitleId = header->targets.titles[0];
 
-        if (end < offset || end > fileSize)
-            readFailed = true;
+    isAllowed = PluginCheck_Ask(plugin, fileSize, &input, buffer, size);
 
-        while (!readFailed && offset < end)
-        {
-            u32 chunk = end - offset;
-
-            if (chunk > sizeof(buffer) - carry)
-                chunk = sizeof(buffer) - carry;
-
-            plugin->pos = offset;
-            if (R_FAILED(IFile_Read(plugin, &total, buffer + carry, chunk)) || (u32)total != chunk)
-            {
-                readFailed = true;
-                break;
-            }
-
-            for (u32 i = 0; i < chunk; ++i)
-            {
-                hash ^= buffer[carry + i];
-                hash *= 0x100000001B3ULL;
-            }
-
-            u32 len = carry + chunk;
-
-            offset += chunk;
-            ScanForKeywords(buffer, len, offset - len, offset == end, found, matchOffset, matchUnit);
-
-            carry = len < SCAN_CARRY_SIZE ? len : SCAN_CARRY_SIZE;
-            for (u32 i = 0; i < carry; ++i)
-                buffer[i] = buffer[len - carry + i];
-        }
-    }
-
-    plugin->pos = savedPos;
-
-    u32 risk = 0;
-    for (u32 i = 0; i < DESTRUCTIVE_KEYWORD_COUNT; ++i)
-        if (found[i])
-            risk += g_destructiveKeywords[i].weight;
-
-    if (risk > 100)
-        risk = 100;
-
-    if (risk == 0 && !readFailed)
-        return true;
-
-    if (!readFailed && IsHashApproved(hash))
-        return true;
-
-    const char  *warningText = Lang(risk <= 20 ? STR_LITTLE_DANGEROUS : risk <= 40 ? STR_MODERATELY_DANGEROUS : STR_VERY_DANGEROUS);
-    char        textBuf[64];
-    u32         keys;
-    bool        result = true;
-    bool        details = false;
-
-    if (readFailed)
-        sprintf(textBuf, "%s", Lang(STR_COULD_NOT_SCAN_THE_WHOLE_FILE));
-    else
-        sprintf(textBuf, Lang(STR_RISK), (unsigned)risk, warningText);
-
-    char matched[256];
-    matched[0] = 0;
-    for (u32 i = 0; i < DESTRUCTIVE_KEYWORD_COUNT; ++i)
-    {
-        if (found[i])
-        {
-            if (matched[0] != 0 && (u32)(strlen(matched) + 2) < (u32)sizeof(matched))
-                strcat(matched, ", ");
-            if ((u32)(strlen(matched) + strlen(g_destructiveKeywords[i].text) + 1) < (u32)sizeof(matched))
-                strcat(matched, g_destructiveKeywords[i].text);
-        }
-    }
-
-    if (matched[0] == 0)
-        strcat(matched, Lang(STR_NONE));
-
-    if (!menuEnterWhenClosed())
-        return false;
-
-    do
-    {
-        Draw_Lock();
-        Draw_ClearFramebuffer();
-
-        if (details)
-        {
-            DrawMatchDetails(plugin, found, matchOffset, matchUnit);
-            Draw_DrawString(10, 205, COLOR_WHITE, Lang(STR_X_BACK_TO_THE_WARNING));
-        }
-        else
-        {
-            Draw_DrawString(10, 10, COLOR_RED, TR("--- 警告 ---", "--- WARNING ---"));
-            u32 posY = Draw_DrawString(30, 30, COLOR_WHITE, readFailed
-                ? TR("この 3gx は最後まで検査できません", "This 3gx could not be fully checked")
-                : TR("この 3gx は破壊的かもしれません", "This 3gx may be destructive"));
-            posY = Draw_DrawString(30, posY + SPACING_Y, COLOR_WHITE, textBuf);
-            posY = Draw_DrawString(30, posY + SPACING_Y, COLOR_WHITE, Lang(STR_MATCHED_KEYWORDS));
-            posY = Draw_DrawString(30, posY + SPACING_Y, COLOR_YELLOW, matched);
-            Draw_DrawString(30, posY + SPACING_Y, COLOR_WHITE,
-                            TR("X: 場所を表示", "X: show the locations"));
-            Draw_DrawString(10, 205, COLOR_WHITE, TR("A: そのまま使う", "A: use it anyway"));
-            Draw_DrawString(10, 216, COLOR_WHITE, TR("B: 使わない", "B: do not use it"));
-        }
-
-        Draw_FlushFramebuffer();
-        Draw_Unlock();
-
-        keys = waitInput();
-
-        if (keys & BUTTON_X)
-            details = !details;
-    }
-    while (!(keys & (BUTTON_A | BUTTON_B)) && !terminationRequest);
-
-    if (terminationRequest || (keys & BUTTON_B))
-        result = false;
-
-    if (result && !readFailed)
-        RememberApproval(hash);
-
-    plugin->pos = savedPos;
-    menuLeave();
-    return result;
+    // ここはプラグインの、始めは 0 の領域になる
+    memset32(buffer, 0, size);
+    return isAllowed;
 }
 
 static Result   OpenFile(IFile *file, const char *path)

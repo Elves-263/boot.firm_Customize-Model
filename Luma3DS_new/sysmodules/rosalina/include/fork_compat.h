@@ -27,9 +27,14 @@
 
 #pragma once
 
+#include "luma_config.h"
+
 // common/rosalina（新しい方と v9.1 で共通の、改変版のコード）は、この版の名前（KEY_B、menuShouldExit、
 // socSend など）で書いてある。v9.1 では、同じ名前のヘッダーが v9.1 の名前に読み替える
 
 // メニューから呼ばれる関数は、メニューの側が表示の準備を済ませている
 #define ForkCompat_MenuEnter()  ((void)0)
 #define ForkCompat_MenuLeave()  ((void)0)
+
+// 温度を華氏で表示するか（その他の設定）
+#define ForkCompat_IsFahrenheit()   ((lumaMcuConfig.flags & MCUCFG_FLAG_TEMPERATURE_IN_FAHRENHEIT) != 0)

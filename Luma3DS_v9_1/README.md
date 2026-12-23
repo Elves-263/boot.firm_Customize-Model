@@ -212,15 +212,40 @@ v1.4 の項には、配布までの間に取りやめたもの（バッテリー
   今までどおり boot.firm に付ける。
 - 日本語と英語を並べていた知らせ（Draw_DrawBilingual）は英語だけを出す。プラグインローダーの題も英語にした。
 
+### 2026-12-23 — ELVES
+- 配布版を v1.6 にした（配布ソースの common/rosalina/include/fork.h の FORK_PACKAGE_TAG）。
+- Rosalina メニューに「Battery info」を足した（配布ソースの common/rosalina/source/menus/battery.c）。残量・電圧・温度・
+  充電の状態、残り時間の推定、残量のグラフの 3 ページ。
+  - 記録は 30 秒ごとに最大 120 件。メニューのスレッドで行う（menuThreadMain と menuDraw から Battery_Sample を呼ぶ）。
+  - 残り時間は、充電の状態が変わってからの記録に直線を当てはめて求める。5 件たまるまでは出さない。
+  - Y で /luma/battery.csv に書き出す。v1.3 までにあった推定の電流・電力は、機種によって外れるので出さない。
+- メニューの右下に、残量のほかに温度と電圧も出す（menu.c。残量は 0.1% 単位）。
+- 破壊 3gx チェッカー（common/rosalina/source/plugin_check.c、plugin_analyze.c）
+  - 判定を AVALON_BOT の cogs/analyze.py と同じものにした。消す命令（IPC の番号）を使う関数と、それを呼ぶ関数を見つけ、
+    大事なパスをそこに渡しているかを調べる。前のもの（plgloader.c の中の、名前の重み付け）は消した。
+  - 警告の画面に、見つかった動きとパス、読めない（暗号化・圧縮）割合を表示する。
+  - プラグイン用に確保してある 5 MiB の、まだ使っていないところを使う。承認の記録（/luma/plugins/.approved3gx）の形は変えていない。
+- FTP サーバー（common/rosalina/source/menus/ftpd.c）
+  - 5 分間なにもしない制御接続を閉じる。満席のときは、1 分以上なにもしていない接続のうちいちばん古いものを閉じる。
+  - 2 秒ごとに IP アドレスと Wi-Fi の状態を調べ、変わったか、つながり直したら、接続と待ち受けを作り直す。
+  - データ接続は空きを待たずに送れる分だけ送り、1 台の遅れでほかの接続を止めない（minisoc.c に socSetNonblocking と
+    socWouldBlock を足した）。60 秒進まない転送は中断する。
+  - 転送数は、正常に終わった転送だけを数える。
+- ファイルブラウザー（common/rosalina/source/menus/fork_menus.c）
+  - コピーの書き込みの確定（flush）を、ブロックごとから最後の 1 回にした。
+  - フォルダの項目を g_menuWorkBuf に 59 件ずつ読む（今までは 4 件ずつ）。256 件ごとの塊を移るときは、覚えておいた
+    塊の終わりの項目から続け、初めから読み直す回数を減らした。
+  - パスが長すぎて開けないフォルダを選んだときは、理由を表示する。
+
 ## 改変したファイル (Modified Files)
 
-本配布物のベース（Luma3DS 3GX フォーク）から ELVES が変更したファイル（2026-11 時点）。
+本配布物のベース（Luma3DS 3GX フォーク）から ELVES が変更したファイル（2026-12 時点）。
 
 - 追加したファイル
   - source/lang.h, source/font_jp_ui.h
   - sysmodules/rosalina/include/fork_compat.h
-  - Rosalina に足した機能（FTP サーバー、ファイルブラウザー、バージョン切り替え、文字入力、日本語の字、
-    起動時の更新確認）と BearSSL 0.6 の一部は、v1.5 から配布ソースの common/ に 1 つだけ置き、両方の版で使う
+  - Rosalina に足した機能（FTP サーバー、バッテリーの画面、破壊 3gx チェッカー、ファイルブラウザー、バージョン切り替え、
+    文字入力、日本語の字、起動時の更新確認）と BearSSL 0.6 の一部は、v1.5 から配布ソースの common/ に 1 つだけ置き、両方の版で使う
     （common/README.md を参照）
 - 変更したファイル
   - source/firm.c, source/firm.h, source/main.c, source/fs.c, source/fs.h, source/fmt.c,

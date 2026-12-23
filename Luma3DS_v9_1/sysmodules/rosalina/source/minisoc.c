@@ -382,6 +382,36 @@ int socPoll(struct pollfd *fds, nfds_t nfds, int timeout)
     return ret;
 }
 
+// libctru の fcntl(F_SETFL, O_NONBLOCK) と同じ要求。送るときに空きを待たなくなる
+int socSetNonblocking(int sockfd)
+{
+    u32 *cmdbuf = getThreadCommandBuffer();
+
+    cmdbuf[0] = IPC_MakeHeader(0x13,3,2); // 0x1300C2
+    cmdbuf[1] = (u32)sockfd;
+    cmdbuf[2] = 4; // F_SETFL
+    cmdbuf[3] = 4; // O_NONBLOCK
+    cmdbuf[4] = IPC_Desc_CurProcessHandle();
+
+    int ret = svcSendSyncRequest(SOCU_handle);
+    if(ret != 0)
+        return ret;
+
+    ret = (int)cmdbuf[1];
+    if(ret == 0)
+        ret = _net_convert_error(cmdbuf[2]);
+
+    return ret < 0 ? -1 : 0;
+}
+
+// すぐ前の送受信が -1 を返したとき、それが「今は空きがない」だけで、接続は続いているか
+bool socWouldBlock(void)
+{
+    u32 *cmdbuf = getThreadCommandBuffer();
+
+    return cmdbuf[1] == 0 && _net_convert_error(cmdbuf[2]) == -EWOULDBLOCK;
+}
+
 int socClose(int sockfd)
 {
     int ret = 0;

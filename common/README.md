@@ -16,6 +16,9 @@
 | include/fork.h | 改変版の版（`FORK_PACKAGE_TAG`。build.bat もここから読む）と、共通の関数の宣言 |
 | source/menus/fork_menus.c | バージョン切り替え、ログ（/luma/log.txt）、SD カードの空き容量の警告、ファイルブラウザー |
 | source/menus/ftpd.c | FTP サーバー |
+| source/menus/battery.c、include/menus/battery.h | バッテリーの画面と記録。v9.1 のメニューの右下の表示にも使う |
+| source/plugin_check.c、include/plugin_check.h | 破壊 3gx チェッカー（3gx を読む、尋ねる画面、承認の記録） |
+| source/plugin_analyze.c、include/plugin_analyze.h | 破壊 3gx の判定。AVALON_BOT の cogs/analyze.py と同じもの（変えるときは一緒に変える） |
 | source/menus/lang.c、include/menus/lang.h | 画面の言葉（`TR("日本語", "English")`。v1.5 からは英語のほうだけを使う）と、その表 |
 | source/menus/text_input.c | 文字入力 |
 | source/font_jp.c、include/font_jp.h | 日本語の字（boot.firm の後ろに付けたフォントと、埋め込みの字形） |

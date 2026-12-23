@@ -311,7 +311,10 @@ void ChainloadWarnIfFailed(void)
 // ---------------------------------------------------------------- ファイルブラウザー
 
 #define FB_MAX 256
-#define FB_READ_MAX 4
+// 1 度に読む項目の数。g_menuWorkBuf に入る分だけ読む
+#define FB_READ_MAX (MENU_WORK_BUF_SIZE / sizeof(FS_DirectoryEntry))
+// 塊の終わりの項目を覚えておく数。塊を移るときに、フォルダを初めから読み直す回数を減らす
+#define FB_EDGE_MAX 16
 #define FB_NAME_COLS ((SCROLL_MARK_X - 10) / SPACING_X - 3)
 #define FB_TITLE      TR("ファイルブラウザー", "File browser")
 #define FB_CLIP_LABEL TR("クリップボード: ", "Clipboard: ")
@@ -319,16 +322,18 @@ void ChainloadWarnIfFailed(void)
 #define FB_SORT_NAME  1
 #define FB_SORT_SIZE  2
 #define FB_SORT_COUNT 3
-static char               g_fbName[FB_MAX + 1][64];
-static bool               g_fbDir[FB_MAX + 1];
-static u64                g_fbSize[FB_MAX + 1];
-static u16                g_fbIndex[FB_MAX + 1];
+// 後ろの FB_EDGE_MAX 個には、塊の終わりの項目の写しを入れる（FileBrowser_EdgeSlot）
+static char               g_fbName[FB_MAX + FB_EDGE_MAX][64];
+static bool               g_fbDir[FB_MAX + FB_EDGE_MAX];
+static u64                g_fbSize[FB_MAX + FB_EDGE_MAX];
+static u16                g_fbIndex[FB_MAX + FB_EDGE_MAX];
 static u16                g_fbOrder[FB_MAX];
-static FS_DirectoryEntry  g_fbEntries[FB_READ_MAX];
+static FS_DirectoryEntry  g_fbEntry;
 static char               g_fbScratch[0x106 * 3];
 static u32                g_fbSort;
 static u32                g_fbBlock;
 static u32                g_fbTotal;
+static u32                g_fbEdges;      // 終わりの項目を覚えている塊の数（先頭の塊から続けて）
 
 static s32 FileBrowser_Compare(bool isDir, const char *name, u64 size, u32 index, u32 e)
 {
@@ -388,32 +393,45 @@ static void FileBrowser_Insert(u32 *count, bool isDir, const char *name, u64 siz
     g_fbIndex[slot] = (u16)index;
 }
 
-static u32 FileBrowser_Load(const char *path)
+// 塊 block の終わりの項目の写しを置く場所。入りきらない塊は最後の 1 つを使い回す
+static u32 FileBrowser_EdgeSlot(u32 block)
 {
+    return FB_MAX + (block < FB_EDGE_MAX - 1 ? block : FB_EDGE_MAX - 1);
+}
+
+static void FileBrowser_SaveEdge(u32 block, u32 last)
+{
+    u32 slot = FileBrowser_EdgeSlot(block);
+
+    memcpy(g_fbName[slot], g_fbName[last], sizeof(g_fbName[0]));
+    g_fbDir[slot] = g_fbDir[last];
+    g_fbSize[slot] = g_fbSize[last];
+    g_fbIndex[slot] = g_fbIndex[last];
+
+    if (block == g_fbEdges && block < FB_EDGE_MAX - 1)
+        ++g_fbEdges;
+}
+
+// g_fbBlock 番目の塊を読む。終わりの項目を覚えている塊は読み飛ばす
+static u32 FileBrowser_LoadBlock(const char *path)
+{
+    FS_DirectoryEntry *entries = (FS_DirectoryEntry *)g_menuWorkBuf;
     u32 count = 0;
+    u32 first = g_fbBlock < g_fbEdges ? g_fbBlock : g_fbEdges;
 
     g_fbTotal = 0;
 
-    for (u32 pass = 0; pass <= g_fbBlock; ++pass)
+    for (u32 pass = first; pass <= g_fbBlock; ++pass)
     {
         FS_Archive arch = 0;
         Handle     dir = 0;
         bool       limited = pass > 0;
+        u32        edge = limited ? FileBrowser_EdgeSlot(pass - 1) : 0;
 
-        if (limited)
+        if (pass > first && count == 0)
         {
-            if (count == 0)
-            {
-                g_fbBlock = pass - 1;
-                break;
-            }
-
-            u32 last = g_fbOrder[count - 1];
-
-            memcpy(g_fbName[FB_MAX], g_fbName[last], sizeof(g_fbName[0]));
-            g_fbDir[FB_MAX] = g_fbDir[last];
-            g_fbSize[FB_MAX] = g_fbSize[last];
-            g_fbIndex[FB_MAX] = g_fbIndex[last];
+            g_fbBlock = pass - 1;
+            break;
         }
 
         count = 0;
@@ -424,26 +442,26 @@ static u32 FileBrowser_Load(const char *path)
         if (R_SUCCEEDED(FSUSER_OpenDirectory(&dir, arch, IFile_MakeUtf8Path(g_utf16Path, path))))
         {
             u32 n = 0, index = 0;
-            while (index < 0xFFFF && R_SUCCEEDED(FSDIR_Read(dir, &n, FB_READ_MAX, g_fbEntries)) && n > 0)
+            while (index < 0xFFFF && R_SUCCEEDED(FSDIR_Read(dir, &n, FB_READ_MAX, entries)) && n > 0)
             {
                 for (u32 i = 0; i < n && index < 0xFFFF; ++i, ++index)
                 {
-                    bool isDir = (g_fbEntries[i].attributes & 1) != 0;
+                    bool isDir = (entries[i].attributes & 1) != 0;
                     char name[sizeof(g_fbName[0])];
 
-                    int units = utf16_to_utf8((u8 *)g_fbScratch, g_fbEntries[i].name, sizeof(g_fbScratch) - 1);
+                    int units = utf16_to_utf8((u8 *)g_fbScratch, entries[i].name, sizeof(g_fbScratch) - 1);
                     if (units < 0 || (u32)units >= sizeof(g_fbScratch))
                         continue;
                     g_fbScratch[units] = 0;
                     Draw_ClipText(name, sizeof(name), g_fbScratch, sizeof(name) - 1);
 
-                    if (pass == 0)
+                    if (pass == first)
                         ++g_fbTotal;
 
-                    if (limited && FileBrowser_Compare(isDir, name, g_fbEntries[i].fileSize, index, FB_MAX) <= 0)
+                    if (limited && FileBrowser_Compare(isDir, name, entries[i].fileSize, index, edge) <= 0)
                         continue;
 
-                    FileBrowser_Insert(&count, isDir, name, g_fbEntries[i].fileSize, index);
+                    FileBrowser_Insert(&count, isDir, name, entries[i].fileSize, index);
                 }
             }
             FSDIR_Close(dir);
@@ -451,8 +469,36 @@ static u32 FileBrowser_Load(const char *path)
 
         FSUSER_CloseArchive(arch);
 
-        if (pass == 0 && g_fbBlock * FB_MAX >= g_fbTotal)
+        if (count > 0)
+            FileBrowser_SaveEdge(pass, g_fbOrder[count - 1]);
+
+        if (pass == first && g_fbBlock * FB_MAX >= g_fbTotal)
             g_fbBlock = g_fbTotal > 0 ? (g_fbTotal - 1) / FB_MAX : 0;
+    }
+
+    return count;
+}
+
+// フォルダを開いたとき、並べ方や中身が変わったときに使う
+static u32 FileBrowser_Load(const char *path)
+{
+    g_fbEdges = 0;
+    return FileBrowser_LoadBlock(path);
+}
+
+// 同じフォルダの、ほかの塊へ移る
+static u32 FileBrowser_MoveBlock(const char *path, u32 block)
+{
+    u32 total = g_fbTotal;
+
+    g_fbBlock = block;
+    u32 count = FileBrowser_LoadBlock(path);
+
+    // FTP などで中身が変わっていたら、覚えていた項目は使えないので初めから読み直す
+    if (count == 0 || g_fbTotal != total)
+    {
+        g_fbBlock = block;
+        count = FileBrowser_Load(path);
     }
 
     return count;
@@ -460,6 +506,7 @@ static u32 FileBrowser_Load(const char *path)
 
 static bool FileBrowser_GetName(const char *dirPath, u32 e)
 {
+    FS_DirectoryEntry *entries = (FS_DirectoryEntry *)g_menuWorkBuf;
     FS_Archive arch = 0;
     Handle     dir = 0;
     bool       found = false;
@@ -470,11 +517,11 @@ static bool FileBrowser_GetName(const char *dirPath, u32 e)
     if (R_SUCCEEDED(FSUSER_OpenDirectory(&dir, arch, IFile_MakeUtf8Path(g_utf16Path, dirPath))))
     {
         u32 n = 0, index = 0;
-        while (R_SUCCEEDED(FSDIR_Read(dir, &n, FB_READ_MAX, g_fbEntries)) && n > 0)
+        while (R_SUCCEEDED(FSDIR_Read(dir, &n, FB_READ_MAX, entries)) && n > 0)
         {
             if (g_fbIndex[e] < index + n)
             {
-                const FS_DirectoryEntry *entry = &g_fbEntries[g_fbIndex[e] - index];
+                const FS_DirectoryEntry *entry = &entries[g_fbIndex[e] - index];
                 int units = utf16_to_utf8((u8 *)g_fbScratch, entry->name, sizeof(g_fbScratch) - 1);
                 char shown[sizeof(g_fbName[0])];
 
@@ -632,12 +679,16 @@ static Result __attribute__((noinline)) FileBrowser_CopyFile(const char *src, co
             break;
         }
 
-        res = IFile_Write(&out, &written, g_menuWorkBuf, (u32)read, FS_WRITE_FLUSH);
+        res = IFile_Write(&out, &written, g_menuWorkBuf, (u32)read, 0);
         if (R_FAILED(res))
             break;
 
         FileBrowser_DrawProgress(src, in.pos, size, false);
     }
+
+    // 書き込みの確定は時間がかかるので、最後に 1 度だけ行う
+    if (R_SUCCEEDED(res))
+        res = FSFILE_Flush(out.handle);
 
     IFile_Close(&out);
     IFile_Close(&in);
@@ -702,7 +753,7 @@ static Result FileBrowser_CopyTree(char *src, char *dst, u32 size, bool isDir, u
 
     for (;;)
     {
-        FS_DirectoryEntry *entry = &g_fbEntries[0];
+        FS_DirectoryEntry *entry = &g_fbEntry;
         u32 n = 0;
 
         res = FSDIR_Read(dir, &n, 1, entry);
@@ -1183,8 +1234,7 @@ void RosalinaMenu_FileBrowser(void)
                 ++sel;
             else if ((g_fbBlock + 1) * FB_MAX < g_fbTotal)
             {
-                ++g_fbBlock;
-                count = FileBrowser_Load(path); sel = 0; scroll = 0;
+                count = FileBrowser_MoveBlock(path, g_fbBlock + 1); sel = 0; scroll = 0;
             }
         }
         else if (k & KEY_UP)
@@ -1193,8 +1243,7 @@ void RosalinaMenu_FileBrowser(void)
                 --sel;
             else if (g_fbBlock > 0)
             {
-                --g_fbBlock;
-                count = FileBrowser_Load(path);
+                count = FileBrowser_MoveBlock(path, g_fbBlock - 1);
                 sel = (s32)count + ((!atRoot && g_fbBlock == 0) ? 1 : 0) - 1;
             }
         }
@@ -1239,6 +1288,11 @@ void RosalinaMenu_FileBrowser(void)
                         path[l + nl + 1] = 0;
                         g_fbBlock = 0;
                         count = FileBrowser_Load(path); sel = 0; scroll = 0;
+                    }
+                    else
+                    {
+                        FileBrowser_Notify(FB_TITLE, Lang(STR_PATH_IS_TOO_LONG), false);
+                        count = FileBrowser_Load(path);
                     }
                 }
             }

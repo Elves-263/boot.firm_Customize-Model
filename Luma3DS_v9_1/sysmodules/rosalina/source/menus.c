@@ -37,6 +37,7 @@
 #include "menus/miscellaneous.h"
 #include "menus/sysconfig.h"
 #include "menus/ftpd.h"
+#include "menus/battery.h"
 #include "menus/text_input.h"
 #include "plgloader.h"
 #include "ifile.h"
@@ -45,7 +46,7 @@
 
 Menu rosalinaMenu = {
     TR("Rosalina メニュー", "Rosalina menu"),
-    .nbItems = 14,
+    .nbItems = 15,
     {
         { TR("New 3DS メニュー...", "New 3DS menu..."), MENU, .menu = &N3DSMenu },
         { TR("チート...", "Cheats..."), METHOD, .method = &RosalinaMenu_Cheats },
@@ -60,6 +61,7 @@ Menu rosalinaMenu = {
         { TR("電源オフ", "Power off"), METHOD, .method = &RosalinaMenu_PowerOff },
         { TR("再起動", "Reboot"), METHOD, .method = &RosalinaMenu_Reboot },
         { TR("FTP サーバー", "FTP server"), METHOD, .method = &RosalinaMenu_Ftpd },
+        { TR("バッテリー情報", "Battery info"), METHOD, .method = &RosalinaMenu_BatteryInfo },
         { TR("クレジット", "Credits"), METHOD, .method = &RosalinaMenu_ShowCredits },
     }
 };

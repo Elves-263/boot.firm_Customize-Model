@@ -97,9 +97,6 @@ static const char *const g_strings[STR_COUNT] =
     [STR_LITTLE_DANGEROUS] = TR("少し危険", "slightly dangerous"),
     [STR_MODERATELY_DANGEROUS] = TR("やや危険", "moderately dangerous"),
     [STR_VERY_DANGEROUS] = TR("とても危険", "very dangerous"),
-    [STR_COULD_NOT_SCAN_THE_WHOLE_FILE] = TR("最後まで調べられませんでした", "Could not scan the whole file"),
-    [STR_MATCHED_KEYWORDS] = TR("見つかった言葉:", "Matched keywords:"),
-    [STR_NONE] = TR("（なし）", "(none)"),
     [STR_CHEATS_AUTO_HINT] = TR("A: 入/切  X: 自動（+ 10 秒後、! すぐ）", "A: on/off  X: auto (+ after 10 s, ! at once)"),
 };
 
